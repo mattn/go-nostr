@@ -2,6 +2,7 @@ package nostr
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/mailru/easyjson"
 )
@@ -88,6 +89,14 @@ func (ef Filter) MatchesIgnoringTimestampConstraints(event *Event) bool {
 	for f, v := range ef.Tags {
 		if v != nil && !event.Tags.ContainsAny(f, v) {
 			return false
+		}
+	}
+
+	if ef.Search != "" && event.Content != "" {
+		for _, word := range strings.Split(ef.Search, " ") {
+			if strings.Contains(event.Content, word) {
+				return true
+			}
 		}
 	}
 
