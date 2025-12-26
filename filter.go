@@ -93,10 +93,16 @@ func (ef Filter) MatchesIgnoringTimestampConstraints(event *Event) bool {
 	}
 
 	if ef.Search != "" && event.Content != "" {
-		for _, word := range strings.Split(ef.Search, " ") {
-			if strings.Contains(event.Content, word) {
-				return true
+		found := true
+		content := strings.ToLower(strings.TrimSpace(event.Content))
+		for _, word := range strings.Fields(strings.ToLower(strings.ToLower(ef.Search))) {
+			if !strings.Contains(content, word) {
+				found = false
+				break
 			}
+		}
+		if !found {
+			return false
 		}
 	}
 
