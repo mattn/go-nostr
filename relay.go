@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v3"
+	"github.com/tidwall/gjson"
 )
 
 var subscriptionIDCounter atomic.Int64
@@ -296,7 +297,15 @@ func (r *Relay) ConnectWithTLS(ctx context.Context, tlsConfig *tls.Config) error
 				}
 			case *EOSEEnvelope:
 				if subscription, ok := r.Subscriptions.Load(subIdToSerial(string(*env))); ok {
-					subscription.dispatchEose()
+					// NIP-67: EOSE may carry a hint as a third element ["EOSE", <subid>, [<hint>...]];
+					// EOSEEnvelope only holds the subid, so read it from the raw message.
+					var hint []string
+					if arr := gjson.Parse(message).Array(); len(arr) >= 3 {
+						for _, h := range arr[2].Array() {
+							hint = append(hint, h.String())
+						}
+					}
+					subscription.dispatchEose(hint)
 				}
 			case *ClosedEnvelope:
 				if subscription, ok := r.Subscriptions.Load(subIdToSerial(env.SubscriptionID)); ok {
@@ -436,7 +445,7 @@ func (r *Relay) PrepareSubscription(ctx context.Context, filters Filters, opts .
 		cancel:            cancel,
 		counter:           current,
 		Events:            make(chan *Event),
-		EndOfStoredEvents: make(chan struct{}, 1),
+		EndOfStoredEvents: make(chan EndOfStoredEvent, 1),
 		ClosedReason:      make(chan string, 1),
 		Filters:           filters,
 		match:             filters.Match,
@@ -519,6 +528,43 @@ func (r *Relay) QuerySync(ctx context.Context, filter Filter) ([]*Event, error) 
 	}
 
 	return events, nil
+}
+
+// QuerySyncWithHint is like QuerySync, but also returns the NIP-67 EOSE completeness hint
+// (e.g. ["more"] or ["finish"]), or nil for relays that don't implement NIP-67. A "more" hint
+// means the result set was capped and the caller should paginate to fetch the rest.
+func (r *Relay) QuerySyncWithHint(ctx context.Context, filter Filter) ([]*Event, []string, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		// if no timeout is set, force it to 7 seconds
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, 7*time.Second, errors.New("QuerySyncWithHint() took too long"))
+		defer cancel()
+	}
+
+	sub, err := r.Subscribe(ctx, Filters{filter})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer sub.Unsub()
+
+	events := make([]*Event, 0, max(filter.Limit, 250))
+	for {
+		select {
+		case evt, more := <-sub.Events:
+			if !more {
+				// subscription ended without an explicit EOSE
+				return events, nil, nil
+			}
+			events = append(events, evt)
+		case eose := <-sub.EndOfStoredEvents:
+			// storedwg guarantees every pre-EOSE event has already been delivered above.
+			return events, eose.Hint, nil
+		case <-sub.ClosedReason:
+			return events, nil, nil
+		case <-ctx.Done():
+			return events, nil, ctx.Err()
+		}
+	}
 }
 
 // Count sends a "COUNT" command to the relay and returns the count of events matching the filters.
